@@ -355,6 +355,9 @@ parameters and no new host:
 does not state the direction, so `check-services.mjs`'s `spatial-relation-direction` contract pins it
 against the live service.
 
+For each report, `hits()` reuses the serialized boundary and the interior probe set
+across layers. Queries, results and failure handling remain separate for each layer.
+
 **Probe points** (`probePoints()`) are the centres of a `CFG.coverage.probeGrid` × `probeGrid` grid
 over the parcel's bounding box, offered together with the parcel's stored point, each rounded to
 `coordDecimals` **first** and kept only if the rounded point is strictly inside an outer ring and
@@ -417,7 +420,7 @@ there. `coverageFlag()` reads it as Unknown, and it counts as degraded like ever
 both `0`, so a missing latitude or longitude used to pass a naive `Number.isFinite` check and be sent
 as a real point query at `(0, 0)`. `validCoordinate(value, min, max)` rejects `null`, blank strings and
 non-numeric values before any conversion, and checks the result is in range (longitude −180…180,
-latitude −90…90); `coverageHits()` uses it for both the probe-generation point and the point-only
+latitude −90…90); `coverageGeometry()` uses it for both the probe-generation point and the point-only
 query, and serialises only the validated number. Missing geometry together with an invalid stored
 point sends no spatial query at all and renders `pointOnly-unusable`.
 

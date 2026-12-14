@@ -41,10 +41,14 @@ npm run build && npm run preview  # exercise the actual dist/ artifact
 # export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="C:/Program Files/Google/Chrome/Application/chrome.exe"         # Windows (Git Bash; PowerShell: $env:PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = "...")
 npm test                          # unit + Python + browser; every ArcGIS call is mocked
 npm run check:services            # live public ArcGIS contract check
-npm run build && npm run check:deployment   # deployment allowlist, against dist/ or a URL
+npm run build && npm run check:deployment   # live host comparison, defaults to production
 ```
 
-`npm test` proves the code, not a deployment. `npm run test:production` is the
+Use `npm test` for local verification. `check:deployment` reads a live site and
+compares it with `dist/`. Set `DEPLOY_URL` to the intended preview or staging
+URL before running it there. An unpublished local change will differ from production.
+
+`npm run test:production` is the
 one suite that hits live services against a deployed URL — it touches real
 resident data (owner/mailing details) but blanks results before finishing; a
 unit test enforces that. Don't run it casually.

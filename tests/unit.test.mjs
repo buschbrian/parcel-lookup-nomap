@@ -231,6 +231,35 @@ test("a point is inside a polygon only when it is inside a ring and outside ever
   assert.equal(pointInRings(SQUARE_WITH_HOLE,4,5),false,"on a hole's edge");
 });
 
+test("one set of interior probes per lookup, with independent queries for each layer",async()=>{
+  const app=pureApp();
+  const layers=app.CFG.LAYERS.filter(layer=>layer.coverage);
+  let count=0;
+  const requests=[];
+  const hits=vm.runInNewContext(
+    script.slice(script.indexOf("async function coverageQuery("),script.indexOf("const isUrl ="))+"\n;hits;",
+    {...app,CFG:{...app.CFG,LAYERS:layers},
+      probePoints(...args){ count++; return app.probePoints(...args); },
+      schema:async()=>({}),
+      query:async(url,params)=>{ requests.push({url,...params}); return {features:[]}; }
+    });
+  for(const x of [5,2]){
+    requests.length=0;
+    count=0;
+    const rows=await hits(x,5,{rings:SQUARE},{});
+    assert.equal(count,1);
+    assert.equal(rows.length,layers.length);
+    for(const layer of layers){
+      const calls=requests.filter(r=>r.url===layer.url);
+      assert.equal(calls.length,3);
+      const sample=calls.find(r=>r.geometryType==="esriGeometryMultipoint");
+      assert.deepEqual(JSON.parse(sample.geometry).points,
+        JSON.parse(JSON.stringify(app.probePoints({rings:SQUARE},app.CFG.coverage,[x,5]))));
+    }
+  }
+});
+
+
 /* A3-R04. An unreadable vertex used to be skipped, which silently dropped two
    edges from the even-odd count and flipped the parity — the function returned
    a confident wrong answer instead of declining to give one. The consequence

@@ -2101,6 +2101,22 @@ async function coverageQuery(url,params,oidField,signal){
   return answer("incomplete");
 }
 
+function coverageGeometry(lon,lat,parcelGeometry,boundary){
+  const rings=(parcelGeometry&&parcelGeometry.rings)||null;
+  const polygonUsable=Array.isArray(rings)&&
+    rings.some(ring=>Array.isArray(ring)&&ring.length>=3);
+  const nlon=validCoordinate(lon,-180,180)?Number(lon):null;
+  const nlat=validCoordinate(lat,-90,90)?Number(lat):null;
+  const storedPointValid=nlon!=null&&nlat!=null;
+  const probes=polygonUsable
+    ? probePoints(parcelGeometry,CFG.coverage,storedPointValid?[nlon,nlat]:null)
+    : [];
+  const usePolygon=polygonUsable&&probes.length>0;
+  return {polygonUsable,storedPointValid,nlon,nlat,probeCount:probes.length,
+    polygon:usePolygon?boundary():null,
+    multipoint:usePolygon?JSON.stringify({points:probes,spatialReference:{wkid:4326}}):null};
+}
+
 /* A coverage layer's three queries, joined into one answer.
 
    Q2 and Q3 join to Q1 by object id only; designations are grouped after the
@@ -2112,19 +2128,11 @@ async function coverageQuery(url,params,oidField,signal){
 
    Cancellation propagates: an aborted lookup throws rather than rendering a
    degraded state for a search the resident has already replaced. */
-async function coverageHits(L,lon,lat,parcelGeometry,signal){
+async function coverageHits(L,geometry,signal){
   const identity=coverageIdentity(L);
   const oidField=identity.oid;
-  const rings=(parcelGeometry&&parcelGeometry.rings)||null;
-  const polygonUsable=Array.isArray(rings)&&
-    rings.some(ring=>Array.isArray(ring)&&ring.length>=3);
-  const nlon=validCoordinate(lon,-180,180)?Number(lon):null;
-  const nlat=validCoordinate(lat,-90,90)?Number(lat):null;
-  const storedPointValid=nlon!=null&&nlat!=null;
-  const probes=polygonUsable
-    ? probePoints(parcelGeometry,CFG.coverage,storedPointValid?[nlon,nlat]:null)
-    : [];
-  const usePolygon=polygonUsable&&probes.length>0;
+  const {polygonUsable,storedPointValid,nlon,nlat,probeCount,multipoint}=geometry;
+  const usePolygon=geometry.polygon!=null;
   const dead={status:"ok",features:[]};
 
   const settle=(result,fallback)=>{
@@ -2135,13 +2143,12 @@ async function coverageHits(L,lon,lat,parcelGeometry,signal){
 
   let q1=dead,q2=dead,q3=dead,schemaResult;
   if(usePolygon){
-    const polygon={geometry:JSON.stringify(parcelGeometry),
+    const polygon={geometry:geometry.polygon,
       geometryType:"esriGeometryPolygon",inSR:"4326"};
     const settled=await Promise.allSettled([
       coverageQuery(L.url,{...polygon,spatialRel:"esriSpatialRelIntersects",
         outFields:outFieldsFor(L)},oidField,signal),
-      coverageQuery(L.url,{geometry:JSON.stringify({points:probes,
-        spatialReference:{wkid:4326}}),geometryType:"esriGeometryMultipoint",inSR:"4326",
+      coverageQuery(L.url,{geometry:multipoint,geometryType:"esriGeometryMultipoint",inSR:"4326",
         spatialRel:"esriSpatialRelIntersects",outFields:oidField},oidField,signal),
       coverageQuery(L.url,{...polygon,spatialRel:"esriSpatialRelWithin",
         outFields:oidField},oidField,signal),
@@ -2201,7 +2208,7 @@ async function coverageHits(L,lon,lat,parcelGeometry,signal){
     identity:identityMissing?"missing":"ok",
     unidentified,
     polygon:polygonUsable?"usable":"unusable",
-    probes:probes.length,
+    probes:probeCount,
     storedPoint:storedPointValid?"valid":"invalid",
     pointHits
   });
@@ -2232,7 +2239,7 @@ async function coverageHits(L,lon,lat,parcelGeometry,signal){
     schemaFailed, files:[], attachmentsFailed:false,
     byKey:grouped.groups, candidateKeys:[...candidates], confirmedKeys:confirmed,
     wholeKeys, coveredKeys:covered, unconfirmedKeys:unconfirmed, shownKeys,
-    probeCount:probes.length, state, health,
+    probeCount, state, health,
     ambiguous: state==="overlap"||state==="conflict",
     coverageDegraded: health.probesFailed||health.wholeCheckFailed||health.incomplete||
       health.identityMissing||state==="unconfirmedOnly"||state==="conflict"||
@@ -2243,19 +2250,25 @@ async function coverageHits(L,lon,lat,parcelGeometry,signal){
 // against every configured layer, in parallel.
 async function hits(lon,lat,parcelGeometry,task){
   const {signal}=task;
+  // Keep preparation inside the layer error boundary and reuse it only for this report.
+  let polygonJson,coverage;
+  const boundary=()=>polygonJson??=JSON.stringify(parcelGeometry);
   const results=await Promise.all(CFG.LAYERS.map(async L=>{
     try{
       // Coverage layers answer from the whole boundary and own their own missing-
       // geometry fallback (a real point query), so they are handled before the
       // guard below turns a missing boundary into a failed layer.
-      if(L.coverage) return await coverageHits(L,lon,lat,parcelGeometry,signal);
+      if(L.coverage){
+        coverage??=coverageGeometry(lon,lat,parcelGeometry,boundary);
+        return await coverageHits(L,coverage,signal);
+      }
       const useParcel=L.geometryMode==="parcel";
       if(useParcel&&!parcelGeometry)
         throw svcError("data","Parcel boundary geometry is unavailable");
       if(!useParcel&&(lat==null||lon==null))
         throw svcError("data","Parcel centroid coordinates are unavailable");
       const geo = {
-        geometry:useParcel?JSON.stringify(parcelGeometry):`${lon},${lat}`,
+        geometry:useParcel?boundary():`${lon},${lat}`,
         geometryType:useParcel?"esriGeometryPolygon":"esriGeometryPoint",
         inSR:"4326", spatialRel:"esriSpatialRelIntersects",
         ...(L.distance?{distance:String(L.distance),units:L.units||"esriSRUnit_Meter"}:{})

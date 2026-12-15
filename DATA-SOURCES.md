@@ -113,3 +113,11 @@ this substantiates `CFG.release.dataReviewedOn = 2026-08-13` rather than recordi
 services, so no source URL or field changed. `CFG.release.dataUpdatedOn` and
 `CFG.parcel.sourceUpdatedOn` now read `2026-10-07`. Brian Busch reviewed the layers the same day,
 so `CFG.release.dataReviewedOn` is now `2026-10-13`. See docs/changes/CHANGES-2026-10-13.md.
+
+**Parcel refresh, 15 December 2026.** `Millcreek_Parcels/0` was refreshed on 1 December 2026
+(`dataLastEditDate` and `schemaLastEditDate` 18:17 UTC; 21,754 parcels, up from 21,744).
+`Zone_Update_2025___Related_Master/2` was also edited on 16 November 2026. `npm run check:services`
+passed against live services, so no source URL or field changed. `CFG.release.dataUpdatedOn` and
+`CFG.parcel.sourceUpdatedOn` now read `2026-12-01`. At Brian Busch's direction on 15 December,
+`CFG.release.dataReviewedOn` is now `2026-12-15`. The per-layer `reviewedOn` dates stay `2026-08-09`.
+See CHANGES-2026-12-15.md.

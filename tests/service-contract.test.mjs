@@ -192,10 +192,9 @@ test("A1-R01: a prerequisite that never retrieved its geometry skips the depende
 });
 
 test("the report cannot carry resident data",()=>{
-  /* The monitor queries parcels with outFields=*, so owner names and mailing
-     details pass through the process. None of it may reach a report that CI
-     uploads as an artifact — only keys, service paths, counts and our own
-     messages. Anything unrecognised is dropped rather than trusted. */
+  /* The known-parcel query requests an explicit list that includes owner
+     and care-of fields. The JSON report drops feature attributes and raw
+     responses. Callers must keep record values out of report text fields. */
   const leaky=[{key:"parcel",ok:false,detail:"/Millcreek_Parcels/FeatureServer/0",
     attributes:{own_name:"ALEX EXAMPLE",care_of:"SOMEONE"},
     features:[{own_name:"ALEX EXAMPLE"}],

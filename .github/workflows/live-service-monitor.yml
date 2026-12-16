@@ -75,10 +75,10 @@ jobs:
           fi
           exit "$status"
 
-      # Retained whether the run passed or failed. A clean report is the evidence a
-      # release candidate needs; a failed one is what the recipient acts on. It is
-      # sanitized by construction - the parcel queries use outFields=*, so owner
-      # names pass through the process that writes it and must never reach the file.
+      # Retained whether the run passed or failed. The known-parcel query
+      # requests an explicit list that includes owner and care-of fields.
+      # service-contract-report.json copies only allowlisted check fields,
+      # excluding parcel attributes and other feature payloads.
       - name: Upload the service contract report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

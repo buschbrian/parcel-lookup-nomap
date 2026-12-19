@@ -282,7 +282,7 @@ There is a build step (Vite, [ADR-0001](docs/decisions/0001-use-vite-with-build-
 but still **no runtime dependencies** — the built pages ship as self-contained HTML with an inline
 script. Developer-only packages run the test suite and are not shipped. The self-contained choice
 means the Content Security Policy needs `'unsafe-inline'` for inline `<style>` and `<script>`; that
-accepted tradeoff is documented in `public/_headers`.
+accepted tradeoff is documented in [CODE.md](CODE.md), section 1.
 
 ### Configuration
 

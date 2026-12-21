@@ -3,6 +3,11 @@
 **Status: step 1 executed and building. 13 August 2026.** Nothing has been extracted yet — that is
 step 2.
 
+> **Update, 18 December 2026.** Hosting moved to Azure Static Web Apps, and Netlify was retired on
+> 16 September 2026 ([ADR-0005](docs/decisions/0005-retire-netlify.md),
+> [docs/azure-hosting.md](docs/azure-hosting.md)). The build now runs Vite 8. The Netlify and Vite 7
+> details below are the 13 August record, kept as history. Steps 2–5 have not started.
+
 ## Step 1 result
 
 `npm install` resolved **vite 7.3.6**, the entry pages moved to the repository root, and

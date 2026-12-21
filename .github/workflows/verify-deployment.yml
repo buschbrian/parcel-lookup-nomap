@@ -1,8 +1,8 @@
 # Verify a release candidate that is already deployed somewhere.
 #
 # This workflow does NOT deploy or promote anything. It takes a URL that someone
-# has already published — a Netlify deploy preview, the staging site, or
-# production immediately after a promotion — and answers one question: is what is
+# has already published — the staging site, or production immediately after a
+# promotion — and answers one question: is what is
 # being served the artifact this repository builds, and does a resident's lookup
 # actually work on it?
 #

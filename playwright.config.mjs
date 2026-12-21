@@ -32,7 +32,7 @@ export default defineConfig({
     // deployed site does not serve. Post ADR-0001 that directory is `dist/`,
     // the built artifact — `npm run test:e2e` builds first, so the suite
     // exercises exactly what deploys rather than unbuilt source.
-    command: "python -m http.server 4318 --bind 127.0.0.1 --directory dist",
+    command: "node scripts/python.mjs -m http.server 4318 --bind 127.0.0.1 --directory dist",
     url: "http://127.0.0.1:4318/index.html",
     /* Never reuse, anywhere. This was `!process.env.CI` — reuse locally, never in
        CI — and on 26 August 2026 the local half of that did exactly what the CI

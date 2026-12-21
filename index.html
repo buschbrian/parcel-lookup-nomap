@@ -330,6 +330,7 @@ details > *:not(summary){font-size:.9063rem}
 
   <section id="results" hidden aria-labelledby="r-head">
     <h2 id="r-head" tabindex="-1">Results</h2>
+    <p id="pending" hidden>Report incomplete. Some sections are still loading.</p>
     <div id="results-body"></div>
     <div class="row" id="actions">
       <button type="button" class="secondary" id="copy">Copy results as text</button>
@@ -458,8 +459,8 @@ const CFG = {
   // suggestDebounceMs is how long a typed edit waits before it is searched.
   // It is configuration rather than a literal so cancellation races can be
   // tested deterministically instead of depending on how fast the run is.
-  // maxConcurrent caps simultaneous requests to ArcGIS and FEMA. One lookup asks
-  // every configured layer for features and schema; unbounded, that was 36 at once.
+  // maxConcurrent caps simultaneous requests to ArcGIS and FEMA, including
+  // feature queries, field descriptions and attachments.
   //
   // 12 was chosen by measurement against the live services, three samples each:
   //
@@ -905,7 +906,22 @@ let items=[], active=-1, chosen=null, seq=0, activeKind=null;
 let activeController = new AbortController();
 const schemaCache = new Map();
 
+function setPending(pending){
+  $("#pending").hidden=!pending;
+  $("#copy").disabled=pending;
+  $("#print").disabled=pending;
+}
+
+function discardPending(){
+  if($("#pending").hidden) return;
+  results$.hidden=true;
+  body$.textContent="";
+  setPending(false);
+  history.replaceState(null,"",location.pathname);
+}
+
 function startTask(kind){
+  discardPending();
   seq++;
   activeController.abort();
   activeController = new AbortController();
@@ -2015,9 +2031,8 @@ async function load(parcelId, label){
       return;
     }
     const lat=rec[P.latField], lon=rec[P.lonField];
-    const overlays = await hits(lon,lat,parcelFeature.geometry,task);
-    if(mine!==seq) return;
-    draw(rec,pSchema,overlays,label,lat,lon,schemaResult.status==="rejected");
+    const schemaFailed=schemaResult.status==="rejected";
+    const showGroup=draw(rec,pSchema,label,lat,lon,schemaFailed);
     // A successful report can be reopened or shared by its own URL (A6). Only the
     // parcel id is ever written — a typed address plus a shared link is not public
     // record the way the parcel id is (SECURITY.md) — and only replaceState, never
@@ -2030,9 +2045,13 @@ async function load(parcelId, label){
     // the sharing this exists for.
     history.replaceState(null, "",
       location.pathname + "?parcel=" + encodeURIComponent(parcelId));
+    const overlays=await hits(lon,lat,parcelFeature.geometry,task,showGroup);
+    if(mine!==seq) return;
+    finishReport(overlays,schemaFailed);
     finishTask(task);
   }catch(err){
     if(mine!==seq || err.kind==="aborted") return;
+    discardPending();
     console.error("[lookup] property load failed:", err.kind, err.message, err.detail||"");
     say(explain(err,"property service"),"error");
     finishTask(task);
@@ -2117,6 +2136,11 @@ function coverageGeometry(lon,lat,parcelGeometry,boundary){
     multipoint:usePolygon?JSON.stringify({points:probes,spatialReference:{wkid:4326}}):null};
 }
 
+// Flags and the hidden flood comparison use raw values, never field labels or domains.
+function layerSchema(L,signal){
+  return L.boolean || L.kind==="femaLocalCrosscheck" ? {} : schema(L.url,signal);
+}
+
 /* A coverage layer's three queries, joined into one answer.
 
    Q2 and Q3 join to Q1 by object id only; designations are grouped after the
@@ -2152,7 +2176,7 @@ async function coverageHits(L,geometry,signal){
         spatialRel:"esriSpatialRelIntersects",outFields:oidField},oidField,signal),
       coverageQuery(L.url,{...polygon,spatialRel:"esriSpatialRelWithin",
         outFields:oidField},oidField,signal),
-      schema(L.url,signal)
+      layerSchema(L,signal)
     ]);
     q1=settle(settled[0],{status:"failed",features:[]});
     q2=settle(settled[1],{status:"failed",features:[]});
@@ -2163,14 +2187,14 @@ async function coverageHits(L,geometry,signal){
       coverageQuery(L.url,{geometry:nlon+","+nlat,
         geometryType:"esriGeometryPoint",inSR:"4326",
         spatialRel:"esriSpatialRelIntersects",outFields:outFieldsFor(L)},oidField,signal),
-      schema(L.url,signal)
+      layerSchema(L,signal)
     ]);
     q1=settle(settled[0],{status:"failed",features:[]});
     schemaResult=settled[1];
   }else{
     // No usable boundary evidence and no usable stored point: nothing can be
     // queried, and the state says exactly that rather than implying an answer.
-    schemaResult=(await Promise.allSettled([schema(L.url,signal)]))[0];
+    schemaResult=(await Promise.allSettled([layerSchema(L,signal)]))[0];
   }
 
   if(schemaResult&&schemaResult.status==="rejected"&&schemaResult.reason?.kind==="aborted")
@@ -2248,12 +2272,12 @@ async function coverageHits(L,geometry,signal){
 
 // Spatially intersect the parcel boundary (or its stored point, as configured)
 // against every configured layer, in parallel.
-async function hits(lon,lat,parcelGeometry,task){
+async function hits(lon,lat,parcelGeometry,task,showGroup){
   const {signal}=task;
   // Keep preparation inside the layer error boundary and reuse it only for this report.
   let polygonJson,coverage;
   const boundary=()=>polygonJson??=JSON.stringify(parcelGeometry);
-  const results=await Promise.all(CFG.LAYERS.map(async L=>{
+  const pending=CFG.LAYERS.map(async L=>{
     try{
       // Coverage layers answer from the whole boundary and own their own missing-
       // geometry fallback (a real point query), so they are handled before the
@@ -2275,7 +2299,7 @@ async function hits(lon,lat,parcelGeometry,task){
       };
       const [queryResult,schemaResult] = await Promise.allSettled([
         query(L.url,{...geo,outFields:outFieldsFor(L)},signal),
-        schema(L.url,signal)
+        layerSchema(L,signal)
       ]);
       if(queryResult.status==="rejected") throw queryResult.reason;
       if(schemaResult.status==="rejected" && schemaResult.reason?.kind==="aborted")
@@ -2320,7 +2344,22 @@ async function hits(lon,lat,parcelGeometry,task){
       return {...L, attrs:null, all:[], sch:{}, failed:true,
         failedReason:e.kind||"unknown", files:[], attachmentsFailed:false};
     }
+  });
+
+  // Keep the original request order. Resolve cards independently, including hidden inputs.
+  const groups=new Set(CFG.LAYERS.map(l=>l.group));
+  await Promise.all([...groups].map(async group=>{
+    const members=CFG.LAYERS.filter(l=>l.group===group);
+    const dependencies=new Set(members.flatMap(l=>l.dependsOn||[]));
+    const rows=await Promise.all(pending.filter((_,i)=>
+      CFG.LAYERS[i].group===group||dependencies.has(CFG.LAYERS[i].key)));
+    verifyFlood(rows);
+    if(!signal?.aborted) showGroup?.(group,rows);
   }));
+  return Promise.all(pending);
+}
+
+function verifyFlood(results){
   const live=results.find(o=>o.kind==="femaFlood");
   const local=results.find(o=>o.kind==="femaLocalCrosscheck");
   if(live){
@@ -2340,7 +2379,6 @@ async function hits(lon,lat,parcelGeometry,task){
       live.verificationMismatch=live.verification.state==="no";
     }
   }
-  return results;
 }
 
 const isUrl = v => typeof v==="string" && /^https?:\/\//i.test(v.trim());
@@ -2442,7 +2480,7 @@ function attributionNote(items){
     ", checked "+spokenDate(reviewedOn)+" — "+labels.join(", ")+".");
 }
 
-function draw(rec,sch,overlays,label,lat,lon,parcelSchemaFailed=false){
+function draw(rec,sch,label,lat,lon,parcelSchemaFailed=false){
   const P=CFG.parcel;
   body$.textContent="";
   head$.textContent = "Results for " + (rec.prop_location || label);
@@ -2486,12 +2524,10 @@ function draw(rec,sch,overlays,label,lat,lon,parcelSchemaFailed=false){
       el("a",{href:assessorLink,rel:"noopener",text:"Salt Lake County Assessor"})
     ]));
   }
-  // Not appended yet: this card leads the report, and CFG.firstGroup's card
-  // (Zoning) follows it, below.
 
   /* ---- Grouped layer results ---- */
   const groups=[...new Set(CFG.LAYERS.filter(L=>!L.hidden).map(L=>L.group))];
-  function renderGroupCard(g){
+  function renderGroupCard(g,overlays){
     const rows=overlays.filter(o=>o.group===g && !o.hidden);
     if(!rows.length) return null;
     const card=el("div",{class:"card"});
@@ -2762,21 +2798,19 @@ function draw(rec,sch,overlays,label,lat,lon,parcelSchemaFailed=false){
     return card;
   }
 
-  /* ---- Card order: Property record, then CFG.firstGroup (Zoning) ----
-     The property's own facts lead the report: a resident who looked up an
-     address sees the record for that address first, and what governs it
-     second (15 September 2026). This reverses the order A7 shipped on
-     10 September. CFG.firstGroup still decides which LAYERS group follows
-     Property record; if that group renders no card on a given lookup, the
-     remaining groups simply follow in their normal order. Property record is
-     no longer order-dependent, so it can never be lost. */
   body$.append(c1);
-  const firstCard = groups.includes(CFG.firstGroup) ? renderGroupCard(CFG.firstGroup) : null;
-  if(firstCard) body$.append(firstCard);
-  groups.filter(g=>g!==CFG.firstGroup).forEach(g=>{
-    const card=renderGroupCard(g);
-    if(card) body$.append(card);
-  });
+  const slots=new Map();
+  if(groups.includes(CFG.firstGroup)){
+    groups.splice(groups.indexOf(CFG.firstGroup),1);
+    groups.unshift(CFG.firstGroup);
+  }
+  for(const group of groups){
+    const slot=el("div",{class:"card","aria-busy":"true"},[
+      el("h3",{text:group}),el("p",{text:"Loading…"})
+    ]);
+    slots.set(group,slot);
+    body$.append(slot);
+  }
 
   /* ---- Location + visual equivalent ---- */
   const c4=el("div",{class:"card"});
@@ -2815,13 +2849,23 @@ function draw(rec,sch,overlays,label,lat,lon,parcelSchemaFailed=false){
   }
   body$.append(c4);
 
+  setPending(true);
+  results$.hidden=false;
+  say("Property record ready. Other sections are loading.");
+  head$.focus();
+  return (group,rows)=>{
+    const slot=slots.get(group);
+    if(slot) slot.replaceWith(renderGroupCard(group,rows));
+  };
+}
+
+function finishReport(overlays,parcelSchemaFailed){
+  setPending(false);
   const degraded = overlays.filter(o=>o.failed||o.schemaFailed||o.attachmentsFailed||o.ambiguous||o.verificationMismatch||o.coverageDegraded).length+
     (parcelSchemaFailed?1:0);
-  results$.hidden=false;
   say(degraded
       ? "Results ready. "+degraded+" data source issue(s) are marked in the results."
       : "Results ready.");
-  head$.focus();          // move focus so screen readers land on the results
 }
 
 /* --- Copy / print ------------------------------------------------ */

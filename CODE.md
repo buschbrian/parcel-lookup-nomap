@@ -44,7 +44,7 @@ The body contains a banner, one main landmark and a footer. Main contains:
 
 - an ARIA 1.2 address combobox;
 - a polite status region;
-- a hidden-until-ready results section;
+- a results section that appears when the property record is ready;
 - a static staffed fallback that remains available without JavaScript.
 
 Results use headings and description lists. `dt` and `dd` preserve each label/value relationship.
@@ -328,6 +328,16 @@ also define an ArcGIS search distance and units. Layers marked `coverage: true` 
 `coverageHits()` before that split — they answer from the boundary and own their own fallback for a
 missing one, described below.
 
+The parcel card and map link appear first. Each group has a labeled placeholder while its
+queries run. `hits()` starts requests in configuration order and updates each group when its
+rows and dependencies settle. The Natural hazards card waits for both flood sources so the
+comparison never appears as an interim determination. A new search cancels pending requests
+and discards the unfinished report and its link.
+
+`layerSchema()` skips metadata for boolean answers and the hidden local flood comparison.
+These use raw values. Fields that display decoded values still use live metadata, cached for
+the life of the page after a successful response.
+
 For each layer, `hits()`:
 
 1. settles feature and schema requests separately;
@@ -439,16 +449,11 @@ sentence belongs to. That row **is** the first sentence, so the paragraphs that 
 `sentences.slice(1)`; rendering the whole list after the row repeated the sentence immediately below
 itself in the DOM and in the copied text (RENDER-001).
 
-`draw()` emits cards in this order (changed 10 September 2026, PR A7 — Zoning used to come after
-Property record):
+`draw()` keeps the same order even when requests finish out of order.
 
-1. **`CFG.firstGroup`'s card** — currently `"Zoning"`. Zoning leads the report so a resident hears
-   what governs the property before the property's own facts. Each of `zone` and `futureland` also
-   renders its `plainMeaning` sentence — what the layer *is* — directly after that layer's own rows
-   and `coverageSentences()` output.
-2. **Property record** — formatted facts, owners and a validated Assessor link. Appended right after
-   `CFG.firstGroup`'s card; if that group renders no card on a given lookup, Property record is
-   appended first instead, so it is never dropped from the page.
+1. **Property record** with formatted facts, owners and a validated Assessor link.
+2. **`CFG.firstGroup`** when present. The default is Zoning. Base zoning and future land use
+   each include `plainMeaning` after the coverage explanation.
 3. **Remaining configured groups**, in `CFG.LAYERS` order — explicit values, booleans, attachments,
    overlap/schema warnings and standing data notes.
 4. **Location** — centroid coordinates and an optional visual-map link.
@@ -469,7 +474,10 @@ Recorded-plat links include the plat name, format and size. The adjacent note de
 scanned files as not screen-reader accessible and gives the staffed description route. An attachment
 failure is visible instead of looking like the parcel has no plat.
 
-After rendering, the live region summarizes degraded sources and focus moves to the results heading.
+Focus moves once to the results heading when the property record appears. When all cards
+settle, `finishReport()` announces the result and any degraded sources without moving focus.
+Copy and Print are disabled until then. Browser printing retains the incomplete-report notice
+and pending section labels.
 
 ### Every card names its data owner and review date (added 10 September 2026)
 
@@ -569,6 +577,20 @@ date.
 ---
 
 ## 8. Verification and operations
+
+### Performance audit
+
+Use system Chrome as described in `AGENTS.md` and run
+`LOOKUP_BENCHMARK=1 npm run test:e2e -- --grep "report timing audit"`.
+The opt-in test measures 15 first and 15 repeat reports at each of two viewport widths.
+It uses a synthetic report with a plat attachment, a 45 ms delay per mocked request,
+and a 450 ms FEMA query every fifth pair. Results show median and 95th percentile
+request counts and elapsed milliseconds from parcel selection to the first property field,
+zoning code and completed report. These are DOM timings. They exclude address search,
+initial page load, paint and real network conditions. The narrow viewport uses desktop CPU.
+With 15 samples per row the 95th percentile is the maximum.
+
+### Routine checks
 
 `npm test` runs JavaScript and Python pure-function checks plus deterministic Playwright/axe browser
 tests with mocked ArcGIS responses. Those tests cover parser forms, FEMA ordering, historic

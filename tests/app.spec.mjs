@@ -280,6 +280,7 @@ async function loadKnownProperty(page){
   await page.locator("#q").press("ArrowDown");
   await page.locator("#q").press("Enter");
   await expect(page.locator("#results")).toBeVisible();
+  await expect(page.locator("#status")).toContainText("Results ready");
 }
 
 test.beforeEach(async({page})=>{
@@ -1808,5 +1809,128 @@ test("a blank or out-of-range stored coordinate does not become a map link eithe
 test("a parcel deep link produces no detectable axe violations",async({page})=>{
   await page.goto("/index.html?parcel=16283040280000");
   await expect(page.locator("#results")).toBeVisible();
+  await expect(page.locator("#status")).toContainText("Results ready");
   expect((await new AxeBuilder({page}).analyze()).violations).toEqual([]);
+});
+
+async function holdFloodQuery(page){
+  const gate=Promise.withResolvers();
+  await page.route("**/arcgis/rest/services/public/NFHL/MapServer/28/query*",async route=>{
+    await gate.promise;
+    await route.fallback();
+  });
+  return gate.resolve;
+}
+
+test("a delayed FEMA check leaves zoning readable without exporting an unfinished report",async({page})=>{
+  const release=await holdFloodQuery(page);
+  try{
+    await page.goto("/index.html?parcel=00000000000001");
+    await expect(zoningCard(page)).toContainText("R-1-8");
+    await expect(page.locator("#results-body")).toContainText("Rocky Mountain Power");
+    await expect(page.locator("#pending")).toBeVisible();
+    await expect(page.locator("#r-head")).toBeFocused();
+    await expect(page.locator("#copy")).toBeDisabled();
+    await expect(page.locator("#print")).toBeDisabled();
+    const busy=page.locator(".card[aria-busy=true]");
+    await expect(busy).toHaveCount(1);
+    await expect(busy).toContainText("Natural hazards");
+    await expect(page.locator("#results-body")).not.toContainText("Highest FEMA flood zone");
+    expect((await new AxeBuilder({page}).analyze()).violations).toEqual([]);
+    await page.emulateMedia({media:"print"});
+    await expect(page.locator("#pending")).toBeVisible();
+    await page.emulateMedia({media:"screen"});
+    await page.locator("#q").focus();
+  }finally{ release(); }
+  await expect(page.locator("#status")).toContainText("Results ready");
+  await expect(page.locator("#q")).toBeFocused();
+  await expect(page.locator("#pending")).toBeHidden();
+  await expect(page.locator(".card[aria-busy=true]")).toHaveCount(0);
+  await expect(page.locator("#results-body")).toContainText("Highest FEMA flood zone");
+  await expect(page.locator("#copy")).toBeEnabled();
+  await expect(page.locator("#print")).toBeEnabled();
+});
+
+test("a new search discards a partial report, even if the last response arrives late",async({page})=>{
+  const release=await holdFloodQuery(page);
+  try{
+    await page.goto("/index.html?parcel=00000000000001");
+    await expect(zoningCard(page)).toContainText("R-1-8");
+    await page.locator("#q").fill("00");
+    await expect(page.locator("#results")).toBeHidden();
+    expect(new URL(page.url()).search).toBe("");
+  }finally{ release(); }
+  await page.locator("#q").fill("00000000000002");
+  await page.locator("#go").click();
+  await expect(page.locator("#status")).toContainText("Results ready");
+  expect(new URL(page.url()).search).toBe("?parcel=00000000000002");
+  await expect(page.locator("#results-body .card")).toHaveCount(10);
+});
+
+test("metadata is fetched once for decoded fields and never for raw flags or the local flood check",async({page})=>{
+  await page.unrouteAll({behavior:"wait"});
+  const requests=await mockArcGIS(page);
+  for(const id of ["00000000000001","00000000000002"]){
+    await page.evaluate(parcel=>load(parcel,"Test property"),id);
+    await expect(page.locator("#status")).toContainText("Results ready");
+  }
+  const metadata=requests.map(r=>new URL(r.url).pathname)
+    .filter(path=>!path.endsWith("/query")&&!path.endsWith("/attachments"));
+  expect(metadata).toHaveLength(12);
+  expect(new Set(metadata).size).toBe(12);
+  expect(metadata.map(serviceName)).toEqual(expect.arrayContaining(["Millcreek_Parcels",ZONE,FUTURE,"FEMA_NFHL"]));
+  const excluded=await page.evaluate(()=>CFG.LAYERS.filter(l=>l.boolean||l.hidden).map(l=>l.url));
+  for(const url of excluded) expect(metadata.some(path=>decodeURI(path).endsWith(decodeURI(url)))).toBe(false);
+});
+
+// Opt-in so timing noise and deliberate delays stay out of the release gate.
+if(process.env.LOOKUP_BENCHMARK==="1") test("report timing audit",async({page})=>{
+  test.setTimeout(180_000);
+  await page.unrouteAll({behavior:"wait"});
+  const state={parcel:{prop_location:"Sample property",parcel_id:"00000000000001"}};
+  const requests=await mockArcGIS(page,state);
+  let slow=false;
+  await page.route("**/arcgis/rest/services/**",async route=>{
+    const url=new URL(route.request().url());
+    const flood=serviceName(url.pathname)==="FEMA_NFHL"&&url.pathname.endsWith("/query");
+    await new Promise(resolve=>setTimeout(resolve,slow&&flood?450:45));
+    await route.fallback();
+  });
+  for(const width of [390,1280]){
+    await page.setViewportSize({width,height:844});
+    const samples=[];
+    for(let i=0;i<15;i++){
+      slow=i%5===4;
+      await page.goto("/index.html");
+      for(const cache of ["first","repeat"]){
+        requests.length=0;
+        const elapsed=await page.evaluate(async()=>{
+          const start=performance.now();
+          let first,zoning;
+          const observer=new MutationObserver(()=>{
+            if(results$.hidden) return;
+            if(body$.querySelector(".card dd")) first??=performance.now()-start;
+            if(body$.textContent.includes("R-1-8")) zoning??=performance.now()-start;
+          });
+          observer.observe(body$,{subtree:true,childList:true});
+          await load("00000000000001","Sample property");
+          observer.disconnect();
+          return {first,zoning,complete:performance.now()-start};
+        });
+        await expect(page.locator("#status")).toContainText("Results ready");
+        expect(elapsed.first).toBeGreaterThan(0);
+        expect(elapsed.zoning).toBeGreaterThan(0);
+        samples.push({...elapsed,cache,slow,calls:requests.length});
+      }
+    }
+    for(const cache of ["first","repeat"]){
+      const set=samples.filter(s=>s.cache===cache);
+      const summary={width,cache,count:set.length};
+      for(const field of ["calls","first","zoning","complete"]){
+        const sorted=set.map(s=>s[field]).sort((a,b)=>a-b);
+        summary[field]=[.5,.95].map(p=>Math.round(sorted[Math.ceil(p*sorted.length)-1]));
+      }
+      console.log("AUDIT p50/p95",JSON.stringify(summary));
+    }
+  }
 });

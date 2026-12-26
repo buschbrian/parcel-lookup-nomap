@@ -393,6 +393,8 @@ test("fault hazard reports the special study area rather than fault proximity",a
   await loadKnownProperty(page);
   const fault=page.locator(".pair",{hasText:"In the UGS surface fault rupture special study area"});
   await expect(fault).toContainText("Yes");
+  // MKZ 18.61.100 requires the report. Short pin on purpose: it guards the word "requires".
+  await expect(page.locator("#results-body")).toContainText("requires a geotechnical report");
   await expect(page.locator("#results-body")).not.toContainText("mapped Quaternary fault");
 });
 

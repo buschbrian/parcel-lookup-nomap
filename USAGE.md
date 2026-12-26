@@ -53,7 +53,11 @@ The page announces the number of matches as you type, tells you if it had to bro
 and moves focus to the **Results** heading when your property loads, so you land directly on the
 information rather than having to hunt for it.
 
-Results are organised under headings — Zoning, Property record, Historic designation, Hazard and
+The property record appears first. Each section says **Loading…** until its checks finish.
+You can read other sections while you wait. The page announces **Results ready** without
+moving you away from what you are reading. Check for any warnings in the report.
+
+Results are organised under headings — Property record, Zoning, Historic designation, Hazard and
 special designations, Subdivision and plat, Natural hazards, Informational hazard screening,
 Representation, Services, Location — so you can jump between them by heading. Each item is a
 description list, so labels and values are correctly associated.
@@ -73,10 +77,13 @@ included in **Copy results as text**.
 
 ### Getting the results out
 
+Wait for **Results ready** to use the Copy and Print buttons. If you print from the browser
+while checks are running, the page marks the report as incomplete.
+
 - **Copy results as text** puts the values, links, warnings, data notes and public disclaimer on your
   clipboard as plain text.
 - **Print results** produces a clean printout, disclaimer included.
-- **The page address itself is a link to this report.** After a lookup finishes, the address bar
+- **The page address itself is a link to this report.** When the property record appears, the address bar
   updates to end with the parcel number — copy it from there, or from your browser's share button,
   to send someone straight to this property's results. Only the parcel number is ever put in the
   address; if you searched by street address, what you typed is not. Selecting **Clear** removes it

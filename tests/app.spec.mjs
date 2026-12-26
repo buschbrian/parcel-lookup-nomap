@@ -280,6 +280,7 @@ async function loadKnownProperty(page){
   await page.locator("#q").press("ArrowDown");
   await page.locator("#q").press("Enter");
   await expect(page.locator("#results")).toBeVisible();
+  await expect(page.locator("#status")).toContainText("Results ready");
 }
 
 test.beforeEach(async({page})=>{
@@ -1810,5 +1811,349 @@ test("a blank or out-of-range stored coordinate does not become a map link eithe
 test("a parcel deep link produces no detectable axe violations",async({page})=>{
   await page.goto("/index.html?parcel=16283040280000");
   await expect(page.locator("#results")).toBeVisible();
+  await expect(page.locator("#status")).toContainText("Results ready");
   expect((await new AxeBuilder({page}).analyze()).violations).toEqual([]);
+});
+
+async function holdFloodQuery(page){
+  const gate=Promise.withResolvers();
+  await page.route("**/arcgis/rest/services/public/NFHL/MapServer/28/query*",async route=>{
+    await gate.promise;
+    await route.fallback();
+  });
+  return gate.resolve;
+}
+
+test("a delayed FEMA check leaves zoning readable without exporting an unfinished report",async({page})=>{
+  const release=await holdFloodQuery(page);
+  try{
+    await page.goto("/index.html?parcel=00000000000001");
+    await expect(zoningCard(page)).toContainText("R-1-8");
+    await expect(page.locator("#results-body")).toContainText("Rocky Mountain Power");
+    await expect(page.locator("#pending")).toBeVisible();
+    await expect(page.locator("#r-head")).toBeFocused();
+    await expect(page.locator("#copy")).toBeDisabled();
+    await expect(page.locator("#print")).toBeDisabled();
+    const busy=page.locator(".card[data-pending]");
+    await expect(busy).toHaveCount(1);
+    await expect(busy).toContainText("Natural hazards");
+    await expect(page.locator("#results-body")).not.toContainText("Highest FEMA flood zone");
+    expect((await new AxeBuilder({page}).analyze()).violations).toEqual([]);
+    await page.emulateMedia({media:"print"});
+    await expect(page.locator("#pending")).toBeVisible();
+    await page.emulateMedia({media:"screen"});
+    await page.locator("#q").focus();
+  }finally{ release(); }
+  await expect(page.locator("#status")).toContainText("Results ready");
+  await expect(page.locator("#q")).toBeFocused();
+  await expect(page.locator("#pending")).toBeHidden();
+  await expect(page.locator(".card[data-pending]")).toHaveCount(0);
+  await expect(page.locator("#results-body")).toContainText("Highest FEMA flood zone");
+  await expect(page.locator("#copy")).toBeEnabled();
+  await expect(page.locator("#print")).toBeEnabled();
+});
+
+test("a new search discards a partial report, even if the last response arrives late",async({page})=>{
+  const release=await holdFloodQuery(page);
+  try{
+    await page.goto("/index.html?parcel=00000000000001");
+    await expect(zoningCard(page)).toContainText("R-1-8");
+    await page.locator("#q").fill("00");
+    await expect(page.locator("#results")).toBeHidden();
+    expect(new URL(page.url()).search).toBe("");
+  }finally{ release(); }
+  await page.locator("#q").fill("00000000000002");
+  await page.locator("#go").click();
+  await expect(page.locator("#status")).toContainText("Results ready");
+  expect(new URL(page.url()).search).toBe("?parcel=00000000000002");
+  await expect(page.locator("#results-body .card")).toHaveCount(10);
+});
+
+test("metadata is fetched once for decoded fields and never for raw flags or the local flood check",async({page})=>{
+  await page.unrouteAll({behavior:"wait"});
+  const requests=await mockArcGIS(page);
+  for(const id of ["00000000000001","00000000000002"]){
+    await page.evaluate(parcel=>load(parcel,"Test property"),id);
+    await expect(page.locator("#status")).toContainText("Results ready");
+  }
+  const metadata=requests.map(r=>new URL(r.url).pathname)
+    .filter(path=>!path.endsWith("/query")&&!path.endsWith("/attachments"));
+  expect(metadata).toHaveLength(12);
+  expect(new Set(metadata).size).toBe(12);
+  expect(metadata.map(serviceName)).toEqual(expect.arrayContaining(["Millcreek_Parcels",ZONE,FUTURE,"FEMA_NFHL"]));
+  const excluded=await page.evaluate(()=>CFG.LAYERS.filter(l=>l.boolean||l.hidden).map(l=>l.url));
+  for(const url of excluded) expect(metadata.some(path=>decodeURI(path).endsWith(decodeURI(url)))).toBe(false);
+});
+
+test("sections that finish out of order keep their place, heading and focus",async({page})=>{
+  const gate=Promise.withResolvers();
+  await page.route(`**/${ZONE}/**/query*`,async route=>{ await gate.promise; await route.fallback(); });
+  const headings=page.locator("#results-body .card > h3");
+  try{
+    await page.evaluate(()=>{
+      window.said=[]; window.headingFocus=0;
+      new MutationObserver(()=>said.push(status$.textContent)).observe(status$,{childList:true});
+      head$.addEventListener("focus",()=>headingFocus++);
+      load("00000000000001","Test property");
+    });
+    const pending=page.locator(".card[data-pending]");
+    await expect(pending).toHaveCount(1);
+    await expect(pending).toHaveText("ZoningLoading…");
+    // JAWS skips aria-busy content, which would hide that a section is still coming.
+    await expect(page.locator("#results-body [aria-busy]")).toHaveCount(0);
+    expect((await headings.allTextContents()).slice(0,3))
+      .toEqual(["Property record","Zoning","Historic designation"]);
+    await page.evaluate(()=>{ window.zoningHeading=body$.querySelector("[data-pending] h3"); });
+    await page.getByRole("link",{name:"Salt Lake County Assessor"}).focus();
+  }finally{ gate.resolve(); }
+  await expect(page.locator("#status")).toHaveText("Results ready.");
+  await expect(zoningCard(page)).toContainText("R-1-8");
+  await expect(zoningCard(page)).not.toContainText("Loading");
+  expect((await headings.allTextContents()).slice(0,3))
+    .toEqual(["Property record","Zoning","Historic designation"]);
+  await expect(page.getByRole("link",{name:"Salt Lake County Assessor"})).toBeFocused();
+  expect(await page.evaluate(()=>zoningHeading.isConnected),"a reader on the heading keeps their place").toBe(true);
+  expect(await page.evaluate(()=>headingFocus)).toBe(1);
+  expect(await page.evaluate(()=>said)).toEqual(["Looking up Test property…",
+    "Property record ready. Other sections are loading.","Results ready."]);
+});
+
+test("late answers from an earlier property never reach the next report",async({page})=>{
+  await page.unrouteAll({behavior:"wait"});
+  const state={parcel:{prop_location:"100 SAMPLE ST"}};
+  await mockArcGIS(page,state);
+  const old=Promise.withResolvers();
+  let first=true;
+  await page.route(`**/${ZONE}/**/query*`,async route=>{
+    if(!first) return route.fallback();
+    await old.promise;
+    await route.fulfill({json:{features:[{attributes:{OBJECTID:901,ZONE_:"OLD-1"}}]}});
+  });
+  // Drop the abort signal so the old answers really do arrive after the new search.
+  await page.evaluate(()=>{
+    const real=window.fetch;
+    window.late=0;
+    window.fetch=async(url,{signal,...init})=>{
+      const response=await real(url,init);
+      const json=response.json.bind(response);
+      response.json=async()=>{ const body=await json(); if(JSON.stringify(body).includes("OLD-1")) late++; return body; };
+      return response;
+    };
+    load("00000000000001","100 SAMPLE ST");
+  });
+  await expect(page.locator("#results-body")).toContainText("Rocky Mountain Power");
+  await expect(zoningCard(page)).toContainText("Loading…");
+  first=false;
+  state.parcel={prop_location:"200 SAMPLE ST"};
+  const release=await holdFloodQuery(page);
+  try{
+    await page.locator("#q").fill("00000000000002");
+    await page.locator("#go").click();
+    await expect(page.locator("#r-head")).toHaveText("Results for 200 SAMPLE ST");
+    await expect(zoningCard(page)).toContainText("R-1-8");
+    old.resolve();
+    await expect.poll(()=>page.evaluate(()=>late)).toBe(3);
+    await page.evaluate(()=>new Promise(resolve=>setTimeout(resolve,50)));
+    // The old report finishing must not mark this one as finished either.
+    await expect(page.locator("#pending")).toBeVisible();
+    await expect(page.locator("#copy")).toBeDisabled();
+    await expect(page.locator("#status")).toContainText("Other sections are loading");
+  }finally{ old.resolve(); release(); }
+  await expect(page.locator("#status")).toContainText("Results ready");
+  await expect(page.locator("#r-head")).toHaveText("Results for 200 SAMPLE ST");
+  await expect(page.locator("#results-body")).not.toContainText("OLD-1");
+  expect(new URL(page.url()).search).toBe("?parcel=00000000000002");
+});
+
+test("a failed check says so beside a pending one, and a new search can recover it",async({page})=>{
+  await page.unrouteAll({behavior:"wait"});
+  const state={layerFailure:"Sensitive_Land_Areas__Feb24"};
+  await mockArcGIS(page,state);
+  const release=await holdFloodQuery(page);
+  const sensitive=page.locator(".pair",{hasText:"In a Sensitive Land Area"}).locator("dd");
+  try{
+    await page.evaluate(()=>{ load("00000000000001","Test property"); });
+    await expect(sensitive).toContainText("Temporarily unavailable");
+    await expect(page.locator(".card[data-pending]")).toHaveText("Natural hazardsLoading…");
+  }finally{ release(); }
+  await expect(page.locator("#status")).toHaveText("Results ready. 1 data source issue(s) are marked in the results.");
+  state.layerFailure=null;
+  await page.locator("#q").fill("00000000000001");
+  await page.locator("#go").click();
+  await expect(page.locator("#status")).toHaveText("Results ready.");
+  await expect(sensitive).toContainText("No");
+});
+
+test("leaving a partial report clears its status message",async({page})=>{
+  const release=await holdFloodQuery(page);
+  try{
+    for(const leave of [()=>page.locator("#q").fill("1344"),()=>page.locator("#clear").click()]){
+      await page.evaluate(()=>{ load("00000000000001","Test property"); });
+      await expect(page.locator("#pending")).toBeVisible();
+      // Hold the suggestions, so only the discarded report can explain the status text.
+      await page.evaluate(()=>{ CFG.request.suggestDebounceMs=60_000; });
+      await leave();
+      await expect(page.locator("#results")).toBeHidden();
+      await expect(page.locator("#status")).toHaveText("");
+      expect(new URL(page.url()).search).toBe("");
+    }
+  }finally{ release(); }
+});
+
+test("an unreadable plat list is unavailable, not a missing plat",async({page})=>{
+  await page.route("**/attachments*",route=>route.fulfill({json:{}}));
+  await page.evaluate(()=>{ load("00000000000001","Test property"); });
+  await expect(page.locator("#status")).toContainText("1 data source issue(s)");
+  await expect(page.locator("#results-body")).toContainText("Recorded platTemporarily unavailable");
+});
+
+test("a section stays Loading while its check is retried",async({page})=>{
+  const gate=Promise.withResolvers();
+  let attempts=0;
+  await page.route("**/Fault_Study_Area/**/query*",async route=>{
+    if(++attempts===1) return route.fulfill({status:500,body:"temporary failure"});
+    await gate.promise;
+    await route.fallback();
+  });
+  try{
+    await page.evaluate(()=>{ load("00000000000001","Test property"); });
+    await expect.poll(()=>attempts).toBe(2);
+    await expect(page.locator(".card[data-pending]")).toHaveText("Natural hazardsLoading…");
+  }finally{ gate.resolve(); }
+  await expect(page.locator("#status")).toHaveText("Results ready.");
+  await expect(page.locator(".pair",{hasText:"surface fault rupture"}).locator("dd")).toContainText("No");
+  expect(attempts).toBe(2);
+});
+
+for(const [what,body] of [["no feature list",{}],["an unreadable feature",{features:[{}]}],
+  ["a cut-off empty list",{features:[],exceededTransferLimit:true}]])
+  test(`a hazard answer with ${what} is a failed check, never a No`,async({page})=>{
+    for(const service of ["Fault_Study_Area","Flood_Hazard_Zones_Final_Update"])
+      await page.route(`**/${service}/**/query*`,route=>route.fulfill({json:body}));
+    await page.evaluate(()=>{ load("00000000000001","Test property"); });
+    await expect(page.locator("#status")).toContainText("2 data source issue(s)");
+    await expect(page.locator(".pair",{hasText:"surface fault rupture"}).locator("dd"))
+      .toContainText("Temporarily unavailable");
+    await expect(page.locator(".pair",{hasText:"Millcreek flood layer matches live FEMA"}).locator("dd"))
+      .toContainText("Unknown");
+  });
+
+test("a cut-off list proves what it contains, never what it lacks",async({page})=>{
+  const answers={
+    "public/NFHL":[{FLD_ZONE:"X",ZONE_SUBTY:"AREA OF MINIMAL FLOOD HAZARD",SFHA_TF:"F"}],
+    LiquefactionPotential:[{POTENTIAL:"Very Low"}],
+    Fault_Study_Area:[{OBJECTID:1}]
+  };
+  await page.route("**/Flood_Hazard_Zones_Final_Update/**/query*",route=>route.fulfill({json:{features:[]}}));
+  for(const service of Object.keys(answers))
+    await page.route(`**/${service}/**/query*`,route=>route.fulfill({json:{exceededTransferLimit:true,
+      features:answers[service].map(attributes=>({attributes}))}}));
+  const lookup=()=>page.evaluate(()=>load("00000000000001","Test property"));
+  const value=label=>page.locator(".pair",{hasText:label}).locator("dd");
+
+  await lookup();
+  await expect(page.locator("#status")).toContainText("2 data source issue(s)");
+  await expect(value("FEMA flood hazard")).toContainText("Temporarily unavailable");
+  await expect(value("Highest mapped liquefaction potential")).toContainText("Temporarily unavailable");
+  await expect(page.locator("#results-body")).not.toContainText("Very Low");
+  await expect(value("surface fault rupture")).toContainText("Yes");
+
+  answers["public/NFHL"]=[{FLD_ZONE:"AE",ZONE_SUBTY:"FLOODWAY",SFHA_TF:"T"}];
+  answers.LiquefactionPotential=[{POTENTIAL:"High"}];
+  await lookup();
+  await expect(page.locator("#status")).toContainText("1 data source issue(s)");
+  await expect(value("In FEMA Special Flood Hazard Area")).toContainText("Yes");
+  await expect(value("Millcreek flood layer matches live FEMA")).toContainText("Unknown");
+  await expect(page.locator(".callout",{hasText:"could not read all of the map"})).toContainText("FEMA flood hazard");
+  await expect(value("Highest mapped liquefaction potential — Category")).toHaveText("High");
+});
+
+test("a subdivision with no object id says its plat is unavailable, not missing",async({page})=>{
+  await page.route("**/Subdivision_Dissovle_3/**/query*",route=>
+    route.fulfill({json:{features:[{attributes:{SUB_PLAT:"SAMPLE PLAT",PLAT_NUM:"1"}}]}}));
+  await page.evaluate(()=>load("00000000000001","Test property"));
+  await expect(page.locator("#status")).toContainText("1 data source issue(s)");
+  await expect(page.locator("#results-body")).toContainText("Recorded platTemporarily unavailable");
+});
+
+test("an unreadable parcel or address answer is a service problem, not a missing property",async({page})=>{
+  let body;
+  for(const service of ["Millcreek_Parcels","Address_Points"])
+    await page.route(`**/${service}/**/query*`,route=>route.fulfill({json:body}));
+  const status=page.locator("#status");
+  const broken=[{},{features:[{}]},{features:[],exceededTransferLimit:true}];
+  for(body of broken){
+    await page.evaluate(()=>load("00000000000001","Test property"));
+    await expect(status).toContainText("The property service is not responding correctly");
+    await page.locator("#q").fill("1344 Chambers");
+    await page.locator("#go").click();
+    await expect(status).toContainText("The address service is not responding correctly");
+  }
+  body={features:[]};
+  await page.evaluate(()=>load("00000000000001","Test property"));
+  await expect(status).toContainText("No parcel found");
+  await page.locator("#q").fill("1344 Chambers");
+  await page.locator("#go").click();
+  await expect(status).toContainText("No property matches");
+});
+
+test("a late parcel-number hint does not replace a finished report's status",async({page})=>{
+  await page.locator("#q").fill("00000000000001");
+  // requestSubmit() has no click, so the page's click handler does not cancel the hint first.
+  await page.locator("#lookup").evaluate(form=>form.requestSubmit());
+  await expect(page.locator("#status")).toHaveText("Results ready.");
+  await page.waitForTimeout(400);
+  await expect(page.locator("#status")).toHaveText("Results ready.");
+});
+
+// Opt-in so timing noise and deliberate delays stay out of the release gate.
+if(process.env.LOOKUP_BENCHMARK==="1") test("report timing audit",async({page})=>{
+  test.setTimeout(180_000);
+  await page.unrouteAll({behavior:"wait"});
+  const state={parcel:{prop_location:"Sample property",parcel_id:"00000000000001"}};
+  const requests=await mockArcGIS(page,state);
+  let slow=false;
+  await page.route("**/arcgis/rest/services/**",async route=>{
+    const url=new URL(route.request().url());
+    const flood=serviceName(url.pathname)==="FEMA_NFHL"&&url.pathname.endsWith("/query");
+    await new Promise(resolve=>setTimeout(resolve,slow&&flood?450:45));
+    await route.fallback();
+  });
+  for(const width of [390,1280]){
+    await page.setViewportSize({width,height:844});
+    const samples=[];
+    for(let i=0;i<15;i++){
+      slow=i%5===4;
+      await page.goto("/index.html");
+      for(const cache of ["first","repeat"]){
+        requests.length=0;
+        const elapsed=await page.evaluate(async()=>{
+          const start=performance.now();
+          let first,zoning;
+          const observer=new MutationObserver(()=>{
+            if(results$.hidden) return;
+            if(body$.querySelector(".card dd")) first??=performance.now()-start;
+            if(body$.textContent.includes("R-1-8")) zoning??=performance.now()-start;
+          });
+          observer.observe(body$,{subtree:true,childList:true});
+          await load("00000000000001","Sample property");
+          observer.disconnect();
+          return {first,zoning,complete:performance.now()-start};
+        });
+        await expect(page.locator("#status")).toContainText("Results ready");
+        expect(elapsed.first).toBeGreaterThan(0);
+        expect(elapsed.zoning).toBeGreaterThan(0);
+        samples.push({...elapsed,cache,slow,calls:requests.length});
+      }
+    }
+    for(const cache of ["first","repeat"]){
+      const set=samples.filter(s=>s.cache===cache);
+      const summary={width,cache,count:set.length};
+      for(const field of ["calls","first","zoning","complete"]){
+        const sorted=set.map(s=>s[field]).sort((a,b)=>a-b);
+        summary[field]=[.5,.95].map(p=>Math.round(sorted[Math.ceil(p*sorted.length)-1]));
+      }
+      console.log("AUDIT p50/p95",JSON.stringify(summary));
+    }
+  }
 });

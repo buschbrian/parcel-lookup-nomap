@@ -1909,6 +1909,8 @@ test("sections that finish out of order keep their place, heading and focus",asy
   await expect(page.locator("#status")).toHaveText("Results ready.");
   await expect(zoningCard(page)).toContainText("R-1-8");
   await expect(zoningCard(page)).not.toContainText("Loading");
+  expect((await headings.allTextContents()).slice(0,3))
+    .toEqual(["Property record","Zoning","Historic designation"]);
   await expect(page.getByRole("link",{name:"Salt Lake County Assessor"})).toBeFocused();
   expect(await page.evaluate(()=>zoningHeading.isConnected),"a reader on the heading keeps their place").toBe(true);
   expect(await page.evaluate(()=>headingFocus)).toBe(1);
@@ -1982,6 +1984,29 @@ test("a failed check says so beside a pending one, and a new search can recover 
   await expect(sensitive).toContainText("No");
 });
 
+test("leaving a partial report clears its status message",async({page})=>{
+  const release=await holdFloodQuery(page);
+  try{
+    for(const leave of [()=>page.locator("#q").fill("1344"),()=>page.locator("#clear").click()]){
+      await page.evaluate(()=>{ load("00000000000001","Test property"); });
+      await expect(page.locator("#pending")).toBeVisible();
+      // Hold the suggestions, so only the discarded report can explain the status text.
+      await page.evaluate(()=>{ CFG.request.suggestDebounceMs=60_000; });
+      await leave();
+      await expect(page.locator("#results")).toBeHidden();
+      await expect(page.locator("#status")).toHaveText("");
+      expect(new URL(page.url()).search).toBe("");
+    }
+  }finally{ release(); }
+});
+
+test("an unreadable plat list is unavailable, not a missing plat",async({page})=>{
+  await page.route("**/attachments*",route=>route.fulfill({json:{}}));
+  await page.evaluate(()=>{ load("00000000000001","Test property"); });
+  await expect(page.locator("#status")).toContainText("1 data source issue(s)");
+  await expect(page.locator("#results-body")).toContainText("Recorded platTemporarily unavailable");
+});
+
 test("a section stays Loading while its check is retried",async({page})=>{
   const gate=Promise.withResolvers();
   let attempts=0;
@@ -2000,7 +2025,8 @@ test("a section stays Loading while its check is retried",async({page})=>{
   expect(attempts).toBe(2);
 });
 
-for(const [what,body] of [["no feature list",{}],["an unreadable feature",{features:[{}]}]])
+for(const [what,body] of [["no feature list",{}],["an unreadable feature",{features:[{}]}],
+  ["a cut-off empty list",{features:[],exceededTransferLimit:true}]])
   test(`a hazard answer with ${what} is a failed check, never a No`,async({page})=>{
     for(const service of ["Fault_Study_Area","Flood_Hazard_Zones_Final_Update"])
       await page.route(`**/${service}/**/query*`,route=>route.fulfill({json:body}));

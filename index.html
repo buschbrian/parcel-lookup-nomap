@@ -919,6 +919,7 @@ function discardPending(){
   results$.hidden=true;
   body$.textContent="";
   setPending(false);
+  say("");
   history.replaceState(null,"",location.pathname);
 }
 
@@ -2311,7 +2312,8 @@ async function hits(lon,lat,parcelGeometry,task,showGroup){
       if(schemaResult.status==="rejected")
         console.warn("[lookup] schema unavailable:",L.key,schemaResult.reason?.kind||"unknown");
       // An unreadable answer is a failed check. Read as empty, it would say "No".
-      if(!Array.isArray(j.features)||j.features.some(f=>!f?.attributes))
+      if(!Array.isArray(j.features)||j.features.some(f=>!f?.attributes)||
+         (!j.features.length&&j.exceededTransferLimit))
         throw svcError("data","Service returned no readable feature list");
       const feats = j.features.map(f=>f.attributes);
       let selected=L.kind==="femaFlood"?selectHighestFlood(feats):
@@ -2332,7 +2334,9 @@ async function hits(lon,lat,parcelGeometry,task,showGroup){
         try{
           const a = await withRetry(()=>fetchJson(
             layerUrl(L.url)+"/"+oid+"/attachments?f=json",signal),signal);
-          out.files = (a.attachmentInfos||[]).map(x=>({
+          if(!Array.isArray(a.attachmentInfos))
+            throw svcError("data","Service returned no attachment list");
+          out.files = a.attachmentInfos.map(x=>({
             id:x.id, name:x.name, type:x.contentType, size:x.size,
             url:layerUrl(L.url)+"/"+oid+"/attachments/"+x.id
           }));

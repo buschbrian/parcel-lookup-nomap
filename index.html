@@ -1123,6 +1123,14 @@ function explain(e, what){
 }
 /* ==== END SHARED REQUEST LAYER ==== */
 
+// An unreadable or cut-off empty answer is a failed check. Read as empty, it would say "No".
+function readableFeatures(j){
+  if(!Array.isArray(j.features)||j.features.some(f=>!f?.attributes)||
+     (!j.features.length&&j.exceededTransferLimit))
+    throw svcError("server","Service returned no readable feature list");
+  return j.features;
+}
+
 // Field aliases + coded-value domains, read from the service itself.
 async function schema(path,signal){
   if(schemaCache.has(path)) return schemaCache.get(path);
@@ -1811,7 +1819,7 @@ async function findAddresses(raw, limit, signal){
       orderByFields:A.searchField,
       resultRecordCount:String(limit||A.max)
     },signal);
-    const items=(j.features||[]).map(f=>f.attributes).filter(a=>a[A.parcelField]);
+    const items=readableFeatures(j).map(f=>f.attributes).filter(a=>a[A.parcelField]);
     // `more` comes from the service, not from items.length: the filter above drops
     // address points with no parcel ID, so a capped result can arrive here shorter
     // than the cap. Counting rows would call that list complete.
@@ -1833,6 +1841,7 @@ q$.addEventListener("input", ()=>{
 
 async function suggest(term,task){
   const {mine,signal}=task;
+  if(mine!==seq) return;                          // a newer search has started
   // A bare 9-14 digit string is a parcel number, not an address.
   if(/^\d{9,14}$/.test(term)){
     closeList();
@@ -2026,7 +2035,7 @@ async function load(parcelId, label){
     if(schemaResult.status==="rejected")
       console.warn("[lookup] parcel schema unavailable:",schemaResult.reason?.kind||"unknown");
     if(mine!==seq) return;
-    const parcelFeature=(j.features||[])[0];
+    const parcelFeature=readableFeatures(j)[0];
     const rec=parcelFeature?.attributes;
     if(!rec){
       say("No parcel found for “"+label+"”. It may be a new subdivision, or outside Millcreek. "+
@@ -2311,13 +2320,16 @@ async function hits(lon,lat,parcelGeometry,task,showGroup){
       const sch=schemaResult.status==="fulfilled" ? schemaResult.value : {};
       if(schemaResult.status==="rejected")
         console.warn("[lookup] schema unavailable:",L.key,schemaResult.reason?.kind||"unknown");
-      // An unreadable answer is a failed check. Read as empty, it would say "No".
-      if(!Array.isArray(j.features)||j.features.some(f=>!f?.attributes)||
-         (!j.features.length&&j.exceededTransferLimit))
-        throw svcError("data","Service returned no readable feature list");
-      const feats = j.features.map(f=>f.attributes);
+      const feats = readableFeatures(j).map(f=>f.attributes);
       let selected=L.kind==="femaFlood"?selectHighestFlood(feats):
         (L.rankField?selectHighestCategory(feats,L.rankField,L.rankOrder):(feats[0]||null));
+      // A cut-off list proves what it contains, never what it lacks. "Yes" and the top
+      // rank stand. A lower "highest" value does not: a worse one may be missing.
+      const cutOff=!!j.exceededTransferLimit;
+      const norm=v=>String(v||"").trim().toUpperCase();
+      if(cutOff&&(L.kind==="femaFlood"?norm(selected.SFHA_TF)!=="T":
+          L.rankField&&norm(selected[L.rankField])!==norm(L.rankOrder.at(-1))))
+        throw svcError("server","Service returned a cut-off list");
       if(L.kind==="femaFlood"&&selected){
         selected={...selected};
         for(const f of ["STATIC_BFE","DEPTH","VELOCITY"])
@@ -2325,13 +2337,14 @@ async function hits(lon,lat,parcelGeometry,task,showGroup){
       }
       const out = {...L, attrs:selected, all:feats, sch, failed:false,
         schemaFailed:schemaResult.status==="rejected", ambiguous:false,
-        files:[], attachmentsFailed:false};
+        incomplete:cutOff&&!L.boolean&&!L.rankField, files:[], attachmentsFailed:false};
       out.ambiguous = (L.cardinality||"one")==="one" && feats.length>1;
 
       // Recorded plat (or any other attachment) on the matched feature.
       const oid = out.attrs && out.attrs[L.oidField||"OBJECTID"];
-      if(L.attachments && oid!=null){
+      if(L.attachments && out.attrs){
         try{
+          if(oid==null) throw svcError("server","Matched feature has no object id");
           const a = await withRetry(()=>fetchJson(
             layerUrl(L.url)+"/"+oid+"/attachments?f=json",signal),signal);
           if(!Array.isArray(a.attachmentInfos))
@@ -2372,7 +2385,7 @@ function verifyFlood(results){
   const live=results.find(o=>o.kind==="femaFlood");
   const local=results.find(o=>o.kind==="femaLocalCrosscheck");
   if(live){
-    if(live.failed || !local || local.failed){
+    if(live.failed || live.incomplete || !local || local.failed || local.incomplete){
       live.verification={state:"unknown",live:live.all||[],local:local?.all||[]};
     }else if(!live.all.length){
       live.verification={state:local.all.length?"no":"unknown",live:[],local:local.all};
@@ -2550,6 +2563,8 @@ function draw(rec,sch,label,lat,lon,parcelSchemaFailed=false){
     const flush=()=>{ if(dl.childNodes.length){ card.append(dl); dl=el("dl",{}); } };
     const gnotes=[];
     rows.forEach(o=>{
+      if(o.incomplete) gnotes.push(o.label+": we could not read all of the map for this property. "+
+        "Some information may be missing. Call "+CFG.contact.phone+".");
       if(!o.failed && o.kind==="femaFlood"){
         if(!o.attrs){
           dl.append(flagPair("In FEMA Special Flood Hazard Area (SFHA)","unknown"));
@@ -2875,7 +2890,7 @@ function draw(rec,sch,label,lat,lon,parcelSchemaFailed=false){
 
 function finishReport(overlays,parcelSchemaFailed){
   setPending(false);
-  const degraded = overlays.filter(o=>o.failed||o.schemaFailed||o.attachmentsFailed||o.ambiguous||o.verificationMismatch||o.coverageDegraded).length+
+  const degraded = overlays.filter(o=>o.failed||o.incomplete||o.schemaFailed||o.attachmentsFailed||o.ambiguous||o.verificationMismatch||o.coverageDegraded).length+
     (parcelSchemaFailed?1:0);
   say(degraded
       ? "Results ready. "+degraded+" data source issue(s) are marked in the results."

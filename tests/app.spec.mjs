@@ -2038,6 +2038,74 @@ for(const [what,body] of [["no feature list",{}],["an unreadable feature",{featu
       .toContainText("Unknown");
   });
 
+test("a cut-off list proves what it contains, never what it lacks",async({page})=>{
+  const answers={
+    "public/NFHL":[{FLD_ZONE:"X",ZONE_SUBTY:"AREA OF MINIMAL FLOOD HAZARD",SFHA_TF:"F"}],
+    LiquefactionPotential:[{POTENTIAL:"Very Low"}],
+    Fault_Study_Area:[{OBJECTID:1}]
+  };
+  await page.route("**/Flood_Hazard_Zones_Final_Update/**/query*",route=>route.fulfill({json:{features:[]}}));
+  for(const service of Object.keys(answers))
+    await page.route(`**/${service}/**/query*`,route=>route.fulfill({json:{exceededTransferLimit:true,
+      features:answers[service].map(attributes=>({attributes}))}}));
+  const lookup=()=>page.evaluate(()=>load("00000000000001","Test property"));
+  const value=label=>page.locator(".pair",{hasText:label}).locator("dd");
+
+  await lookup();
+  await expect(page.locator("#status")).toContainText("2 data source issue(s)");
+  await expect(value("FEMA flood hazard")).toContainText("Temporarily unavailable");
+  await expect(value("Highest mapped liquefaction potential")).toContainText("Temporarily unavailable");
+  await expect(page.locator("#results-body")).not.toContainText("Very Low");
+  await expect(value("surface fault rupture")).toContainText("Yes");
+
+  answers["public/NFHL"]=[{FLD_ZONE:"AE",ZONE_SUBTY:"FLOODWAY",SFHA_TF:"T"}];
+  answers.LiquefactionPotential=[{POTENTIAL:"High"}];
+  await lookup();
+  await expect(page.locator("#status")).toContainText("1 data source issue(s)");
+  await expect(value("In FEMA Special Flood Hazard Area")).toContainText("Yes");
+  await expect(value("Millcreek flood layer matches live FEMA")).toContainText("Unknown");
+  await expect(page.locator(".callout",{hasText:"could not read all of the map"})).toContainText("FEMA flood hazard");
+  await expect(value("Highest mapped liquefaction potential — Category")).toHaveText("High");
+});
+
+test("a subdivision with no object id says its plat is unavailable, not missing",async({page})=>{
+  await page.route("**/Subdivision_Dissovle_3/**/query*",route=>
+    route.fulfill({json:{features:[{attributes:{SUB_PLAT:"SAMPLE PLAT",PLAT_NUM:"1"}}]}}));
+  await page.evaluate(()=>load("00000000000001","Test property"));
+  await expect(page.locator("#status")).toContainText("1 data source issue(s)");
+  await expect(page.locator("#results-body")).toContainText("Recorded platTemporarily unavailable");
+});
+
+test("an unreadable parcel or address answer is a service problem, not a missing property",async({page})=>{
+  let body;
+  for(const service of ["Millcreek_Parcels","Address_Points"])
+    await page.route(`**/${service}/**/query*`,route=>route.fulfill({json:body}));
+  const status=page.locator("#status");
+  const broken=[{},{features:[{}]},{features:[],exceededTransferLimit:true}];
+  for(body of broken){
+    await page.evaluate(()=>load("00000000000001","Test property"));
+    await expect(status).toContainText("The property service is not responding correctly");
+    await page.locator("#q").fill("1344 Chambers");
+    await page.locator("#go").click();
+    await expect(status).toContainText("The address service is not responding correctly");
+  }
+  body={features:[]};
+  await page.evaluate(()=>load("00000000000001","Test property"));
+  await expect(status).toContainText("No parcel found");
+  await page.locator("#q").fill("1344 Chambers");
+  await page.locator("#go").click();
+  await expect(status).toContainText("No property matches");
+});
+
+test("a late parcel-number hint does not replace a finished report's status",async({page})=>{
+  await page.locator("#q").fill("00000000000001");
+  // requestSubmit() has no click, so the page's click handler does not cancel the hint first.
+  await page.locator("#lookup").evaluate(form=>form.requestSubmit());
+  await expect(page.locator("#status")).toHaveText("Results ready.");
+  await page.waitForTimeout(400);
+  await expect(page.locator("#status")).toHaveText("Results ready.");
+});
+
 // Opt-in so timing noise and deliberate delays stay out of the release gate.
 if(process.env.LOOKUP_BENCHMARK==="1") test("report timing audit",async({page})=>{
   test.setTimeout(180_000);

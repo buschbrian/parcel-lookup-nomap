@@ -331,8 +331,9 @@ missing one, described below.
 The parcel card and map link appear first. Each group has a labeled placeholder while its
 queries run. `hits()` starts requests in configuration order and updates each group when its
 rows and dependencies settle. The Natural hazards card waits for both flood sources so the
-comparison never appears as an interim determination. A new search cancels pending requests
-and discards the unfinished report and its link.
+comparison never appears as an interim determination. Results fill the placeholder below its
+existing heading. Placeholders use `data-pending`, not `aria-busy`, because JAWS skips busy
+content. A new search cancels pending requests and discards the unfinished report and its link.
 
 `layerSchema()` skips metadata for boolean answers and the hidden local flood comparison.
 These use raw values. Fields that display decoded values still use live metadata, cached for

@@ -170,6 +170,7 @@ button{
 button:hover{background:var(--accent-dk);border-color:var(--accent-dk)}
 button.secondary{background:var(--bg);color:var(--accent)}
 button.secondary:hover{background:var(--surface)}
+button:disabled{opacity:.55;cursor:not-allowed}
 @media (prefers-color-scheme: dark){
   button{color:#08222f}
   button.secondary{color:var(--accent)}
@@ -603,7 +604,7 @@ const CFG = {
   // record. Property record leads the report (15 September 2026); Zoning
   // follows it, so a resident sees the record for the address they looked up
   // and then what governs it. Must name a group that actually appears in
-  // CFG.LAYERS; see draw() for what happens if it renders no card.
+  // CFG.LAYERS.
   firstGroup: "Zoning",
 
   // Spatial lookups. `geometryMode:"parcel"` uses the full parcel boundary;
@@ -2309,7 +2310,10 @@ async function hits(lon,lat,parcelGeometry,task,showGroup){
       const sch=schemaResult.status==="fulfilled" ? schemaResult.value : {};
       if(schemaResult.status==="rejected")
         console.warn("[lookup] schema unavailable:",L.key,schemaResult.reason?.kind||"unknown");
-      const feats = (j.features||[]).map(f=>f.attributes);
+      // An unreadable answer is a failed check. Read as empty, it would say "No".
+      if(!Array.isArray(j.features)||j.features.some(f=>!f?.attributes))
+        throw svcError("data","Service returned no readable feature list");
+      const feats = j.features.map(f=>f.attributes);
       let selected=L.kind==="femaFlood"?selectHighestFlood(feats):
         (L.rankField?selectHighestCategory(feats,L.rankField,L.rankOrder):(feats[0]||null));
       if(L.kind==="femaFlood"&&selected){
@@ -2806,7 +2810,8 @@ function draw(rec,sch,label,lat,lon,parcelSchemaFailed=false){
     groups.unshift(CFG.firstGroup);
   }
   for(const group of groups){
-    const slot=el("div",{class:"card","aria-busy":"true"},[
+    // Not aria-busy: JAWS skips busy content, so the section would seem to be missing.
+    const slot=el("div",{class:"card","data-pending":""},[
       el("h3",{text:group}),el("p",{text:"Loading…"})
     ]);
     slots.set(group,slot);
@@ -2856,7 +2861,11 @@ function draw(rec,sch,label,lat,lon,parcelSchemaFailed=false){
   head$.focus();
   return (group,rows)=>{
     const slot=slots.get(group);
-    if(slot) slot.replaceWith(renderGroupCard(group,rows));
+    if(!slot) return;
+    // Keep the heading element, so a screen reader already on it does not lose its place.
+    const [,...content]=renderGroupCard(group,rows).childNodes;
+    slot.lastChild.replaceWith(...content);
+    slot.removeAttribute("data-pending");
   };
 }
 

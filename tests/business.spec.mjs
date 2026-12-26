@@ -24,6 +24,7 @@ async function mockArcGIS(page,state={}){
     const json=body=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(body)});
     if(!path.endsWith("/query"))return json({fields:[]});
     if(path.includes("/Address_Points/")){
+      if(state.addressAnswer)return json(state.addressAnswer);
       // exceededTransferLimit is how ArcGIS reports that it capped the result set.
       if(state.addressOverflow) return json({
         features:Array.from({length:10},(unused,index)=>({attributes:{...address,
@@ -39,6 +40,7 @@ async function mockArcGIS(page,state={}){
       return json({features:[{attributes}]});
     }
     if(path.includes("/Millcreek_Parcels/")){
+      if(state.parcelAnswer)return json(state.parcelAnswer);
       if(state.delayParcel)await new Promise(resolve=>setTimeout(resolve,state.delayParcel));
       const where=url.searchParams.get("where")||"";
       const known=[address,otherAddress].find(one=>where.includes(one.ParcelID))||address;
@@ -49,12 +51,14 @@ async function mockArcGIS(page,state={}){
     if(path.includes("/Licensed_Short_Term_Rentals/FeatureServer/0/")){
       if(state.countRental)state.countRental();
       if(state.rentalStatus)return route.fulfill({status:state.rentalStatus,body:"rejected"});
+      if(state.activeAnswer)return json(state.activeAnswer);
       if(state.malformedActiveResponse)return json({});
       return json({features:state.active?[{attributes:{parcel_id:address.ParcelID}}]:[]});
     }
     if(path.includes("/Licensed_Short_Term_Rentals/FeatureServer/1/")){
       if(state.countBuffer)state.countBuffer();
       if(state.bufferFailure)return route.fulfill({status:503,body:"temporary failure"});
+      if(state.bufferAnswer)return json(state.bufferAnswer);
       if(state.malformedBufferResponse)return json({});
       const features=(state.buffers??[{parcel_id:"99999999999999",BUFF_DIST:400}])
         .map(attributes=>({attributes}));
@@ -476,4 +480,118 @@ test("a licensing buffer that genuinely fails still says so rather than answerin
   await loadByKeyboard(page);
   await expect(page.locator(".pair",{hasText:"Within 400 feet"})).toContainText("Unknown");
   await expect(page.locator("#results-body")).toContainText("did not return a result");
+});
+
+/* An unreadable answer is a failed check, on every service this page asks. Read as
+   an empty one it says "not found" or "No", which an applicant would act on. The
+   genuine empty answers are tested beside them so the two cannot be merged. */
+const unreadable=[
+  ["has no feature list",{}],
+  ["has a row without attributes",{features:[{}]}],
+  ["has an empty row",{features:[null]}],
+  ["is cut off before its first row",{features:[],exceededTransferLimit:true}]
+];
+const listedRow="Appears in the October 2026",nearbyRow="Within 400 feet";
+const ownBuffer={attributes:{parcel_id:address.ParcelID,BUFF_DIST:400}};
+const otherBuffer={attributes:{parcel_id:"99999999999999",BUFF_DIST:400}};
+
+async function reopen(page,state){
+  await page.unrouteAll({behavior:"wait"});
+  const requests=await mockArcGIS(page,state);
+  await page.reload();
+  await page.evaluate(()=>{CFG.request.retryDelayMs=1});
+  return requests;
+}
+async function submit(page,term){
+  // Hold the suggestion search back so the submitted search is the one that answers.
+  await page.evaluate(()=>{CFG.request.suggestDebounceMs=60_000});
+  await page.locator("#q").fill(term);
+  await page.locator("#lookup button[type=submit]").click();
+}
+
+for(const [name,answer] of unreadable){
+  test(`an address answer that ${name} is a service problem, not a miss`,async({page})=>{
+    await reopen(page,{addressAnswer:answer});
+    await page.locator("#q").fill("1344 East Chambers Avenue");
+    await expect(page.locator("#status")).toContainText("address service is not responding correctly");
+    await submit(page,"1344 East Chambers");
+    await expect(page.locator("#status")).toContainText("address service is not responding correctly");
+    await expect(page.locator("#status")).toHaveAttribute("data-tone","error");
+  });
+
+  test(`a parcel answer that ${name} is a service problem, not a miss`,async({page})=>{
+    await reopen(page,{parcelAnswer:answer});
+    await submit(page,address.ParcelID);
+    await expect(page.locator("#status")).toContainText("property service is not responding correctly");
+    await expect(page.locator("#results")).toBeHidden();
+  });
+
+  test(`a rental answer that ${name} is Unknown and leaves the buffer answer`,async({page})=>{
+    await reopen(page,{activeAnswer:answer});
+    await submit(page,address.ParcelID);
+    await expect(page.locator(".pair",{hasText:listedRow})).toContainText("Unknown");
+    await expect(page.locator(".pair",{hasText:nearbyRow})).toContainText("Yes");
+    await expect(page.locator("#status")).toContainText("unavailable data source");
+  });
+
+  test(`a buffer answer that ${name} is Unknown and leaves the rental answer`,async({page})=>{
+    await reopen(page,{active:true,bufferAnswer:answer});
+    await submit(page,address.ParcelID);
+    await expect(page.locator(".pair",{hasText:nearbyRow})).toContainText("Unknown");
+    await expect(page.locator(".pair",{hasText:listedRow})).toContainText("Yes");
+    await expect(page.locator("#results-body")).toContainText("did not return a result");
+    await expect(page.locator("#status")).toContainText("unavailable data source");
+  });
+}
+
+test("a cut-off address list with no usable row is a service problem, not a miss",async({page})=>{
+  await reopen(page,{addressAnswer:{
+    features:[{attributes:{...address,ParcelID:null}}],exceededTransferLimit:true}});
+  await submit(page,"1344 East Chambers");
+  await expect(page.locator("#status")).toContainText("address service is not responding correctly");
+});
+
+test("a cut-off buffer list holding only the parcel's own buffer is Unknown, not No",async({page})=>{
+  await reopen(page,{active:true,bufferAnswer:{features:[ownBuffer],exceededTransferLimit:true}});
+  await submit(page,address.ParcelID);
+  await expect(page.locator(".pair",{hasText:nearbyRow})).toContainText("Unknown");
+  await expect(page.locator("#status")).toContainText("unavailable data source");
+});
+
+test("a cut-off buffer list holding another rental's buffer still proves Yes",async({page})=>{
+  await reopen(page,{bufferAnswer:{features:[ownBuffer,otherBuffer],exceededTransferLimit:true}});
+  await submit(page,address.ParcelID);
+  await expect(page.locator(".pair",{hasText:nearbyRow})).toContainText("Yes");
+});
+
+// ArcGIS answers an empty boundary with zero buffers rather than an error (checked
+// live 26 December 2026), so a blank shape would come back as a confident "No".
+for(const [name,shape] of [["missing",undefined],["empty",{rings:[]}],["blank",{rings:[[]]}]]){
+  test(`${name} parcel boundary: nearby rentals are Unknown and is never sent to the buffer layer`,async({page})=>{
+    const requests=await reopen(page,{buffers:[],parcelAnswer:{features:[{attributes:{
+      parcel_id:address.ParcelID,prop_location:address.FullAdd},geometry:shape}]}});
+    await submit(page,address.ParcelID);
+    await expect(page.locator(".pair",{hasText:nearbyRow})).toContainText("Unknown");
+    await expect(page.locator(".pair",{hasText:listedRow})).toContainText("No");
+    expect(requests.filter(request=>request.url.includes("/FeatureServer/1/query"))).toEqual([]);
+  });
+}
+
+test("genuine empty answers still read as not found and No",async({page})=>{
+  await reopen(page,{addressAnswer:{features:[]}});
+  await page.locator("#q").fill("1344 East Chambers Avenue");
+  await expect(page.locator("#status")).toContainText("No addresses match");
+  await submit(page,"1344 East Chambers");
+  await expect(page.locator("#status")).toContainText("No property matches that address");
+
+  await reopen(page,{parcelAnswer:{features:[]}});
+  await submit(page,address.ParcelID);
+  await expect(page.locator("#status")).toContainText("No Millcreek parcel was found");
+
+  await reopen(page,{buffers:[]});
+  await submit(page,address.ParcelID);
+  await expect(page.locator(".pair",{hasText:listedRow})).toContainText("No");
+  await expect(page.locator(".pair",{hasText:nearbyRow})).toContainText("No");
+  await expect(page.locator("#results-body")).not.toContainText("Unknown");
+  await expect(page.locator("#status")).toContainText("Two licensing-map checks completed");
 });

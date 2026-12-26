@@ -409,6 +409,15 @@ function explain(e, what){
 }
 /* ==== END SHARED REQUEST LAYER ==== */
 
+// An unreadable or cut-off empty answer is a failed check. Read as empty, it would say
+// "not found" or "No".
+function readableFeatures(response){
+  if(!Array.isArray(response.features)||response.features.some(feature=>!feature?.attributes)||
+     (!response.features.length&&response.exceededTransferLimit))
+    throw svcError("server","Service returned no readable feature list");
+  return response.features;
+}
+
 function parseAddress(raw){
   const A=CFG.address,dirs=new Set(A.dirs),types=new Set(A.types);let value=String(raw||"").toUpperCase().split(",")[0];
   value=value.replace(/(?:\b(?:APT|APARTMENT|UNIT|STE|SUITE|BLDG|BUILDING|LOT)\b|#)\s*[\w-]*/g," ").replace(/[.,;:]/g," ").replace(/\s+/g," ").trim();
@@ -435,15 +444,19 @@ async function findAddresses(raw,signal){
   if(p.num&&p.street)tiers.push(`${A.numField}='${esc(p.num)}' AND UPPER(${A.nameField}) LIKE '${likeOperand(p.street)}%' ESCAPE '\\'`);
   if(!p.num&&p.street)tiers.push(`UPPER(${A.nameField}) LIKE '${likeOperand(p.street)}%' ESCAPE '\\'`);
   if(p.street.length>2)tiers.push(`UPPER(${A.searchField}) LIKE '%${likeOperand(p.street)}%' ESCAPE '\\'`);
+  let cutOff=false;
   for(const where of [...new Set(tiers)]){
     const response=await query(A.url,{where,outFields:[A.searchField,A.parcelField,...A.extra].join(","),orderByFields:A.searchField,resultRecordCount:String(A.max)},signal);
-    const found=(response.features||[]).map(feature=>feature.attributes)
+    const found=readableFeatures(response).map(feature=>feature.attributes)
       .filter(attributes=>attributes[A.parcelField]);
     // `more` comes from the service, not from found.length: the filter above drops
     // address points with no parcel ID, so a capped result can arrive shorter than
     // the cap. Counting rows would report that partial list as complete.
     if(found.length)return{items:found,more:response.exceededTransferLimit===true};
+    cutOff=cutOff||response.exceededTransferLimit===true;
   }
+  // A cut-off list with no usable row does not show that the address is missing.
+  if(cutOff)throw svcError("server","Service returned a cut-off list with no usable address");
   return{items:[],more:false};
 }
 function closeList(){list$.hidden=true;list$.textContent="";q$.setAttribute("aria-expanded","false");q$.removeAttribute("aria-activedescendant");items=[];active=-1}
@@ -499,7 +512,8 @@ function flagPair(term,state){const row=document.createElement("div");row.classN
 function card(title){const section=document.createElement("div");section.className="card";const heading=document.createElement("h3");heading.textContent=title;section.append(heading);return section}
 function paragraphBox(className,strong,text){const box=document.createElement("div");box.className=className;const p=document.createElement("p");const b=document.createElement("strong");b.textContent=strong;p.append(b,document.createTextNode(text));box.append(p);return box}
 function settledFeatures(result){
-  return result.status==="fulfilled"&&Array.isArray(result.value.features)?result.value.features:null;
+  if(result.status!=="fulfilled")return null;
+  try{return readableFeatures(result.value)}catch{return null}
 }
 function presenceState(features){
   if(!features)return"unknown";
@@ -515,6 +529,8 @@ function renderResult(record,parcelId,activeResult,bufferResult,label){
   if(bufferFeatures){
     const nearby=bufferFeatures.map(feature=>feature.attributes).filter(attributes=>String(attributes[CFG.buffer.originField]||"")!==String(parcelId));
     nearbyState=presenceState(nearby);
+    // A cut-off list proves the buffers it contains, never that there are no others.
+    if(nearbyState==="no"&&bufferResult.value.exceededTransferLimit)nearbyState="unknown";
   }
   list.append(flagPair("Appears in the October 2026 published STR parcel layer",activeState),flagPair("Within 400 feet of another published STR",nearbyState));screen.append(list);
   let meaning;
@@ -531,9 +547,10 @@ async function load(parcelId,label){
   const task=startTask("load");clearTimeout(timer);timer=null;closeList();say("Checking "+label+"…");results$.hidden=true;body$.textContent="";
   try{
     const parcelResponse=await query(CFG.parcel.url,{where:`${CFG.parcel.idField}='${esc(parcelId)}'`,outFields:"parcel_id,prop_location",returnGeometry:"true",outSR:"4326"},task.signal);
-    if(task.mine!==sequence)return;const feature=parcelResponse.features?.[0];if(!feature){say("No Millcreek parcel was found. Check the address or contact Business Licensing.","error");return}
+    if(task.mine!==sequence)return;const feature=readableFeatures(parcelResponse)[0];if(!feature){say("No Millcreek parcel was found. Check the address or contact Business Licensing.","error");return}
     const activePromise=query(CFG.rental.url,{where:`${CFG.rental.idField}='${esc(parcelId)}'`,outFields:CFG.rental.idField},task.signal);
-    const geometry=feature.geometry;const bufferPromise=geometry?query(CFG.buffer.url,{where:"1=1",geometry:JSON.stringify(geometry),geometryType:"esriGeometryPolygon",inSR:"4326",spatialRel:"esriSpatialRelIntersects",outFields:[CFG.buffer.originField,CFG.buffer.distanceField].join(",")},task.signal):Promise.reject(svcError("data","Parcel geometry unavailable"));
+    // ArcGIS answers an empty boundary with zero buffers, which would read as "No".
+    const geometry=feature.geometry?.rings?.[0]?.length?feature.geometry:null;const bufferPromise=geometry?query(CFG.buffer.url,{where:"1=1",geometry:JSON.stringify(geometry),geometryType:"esriGeometryPolygon",inSR:"4326",spatialRel:"esriSpatialRelIntersects",outFields:[CFG.buffer.originField,CFG.buffer.distanceField].join(",")},task.signal):Promise.reject(svcError("data","Parcel geometry unavailable"));
     const[activeResult,bufferResult]=await Promise.allSettled([activePromise,bufferPromise]);if(task.mine!==sequence)return;renderResult(feature.attributes,parcelId,activeResult,bufferResult,label);finishTask(task)
   }catch(error){if(error.kind!=="aborted"&&task.mine===sequence){console.error("[licensing] parcel load failed:",error.kind,error.message,error.detail||"");say(explain(error,"property service"),"error");finishTask(task)}}
 }
